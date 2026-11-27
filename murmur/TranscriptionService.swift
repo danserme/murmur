@@ -20,12 +20,22 @@ nonisolated enum TranscriptionService {
         locale preferred: Locale,
         onProgress: @escaping @MainActor @Sendable (ProgressUpdate) -> Void
     ) async throws -> String {
-        guard SpeechTranscriber.isAvailable else {
-            throw TranscriptionFailed(message: "On-device speech transcription is not available on this Mac.")
-        }
-
         let languageName = TranscriptionLanguage.title(for: preferred)
-        guard let locale = await SpeechTranscriber.supportedLocale(equivalentTo: preferred) else {
+        let appleLocale = SpeechTranscriber.isAvailable
+            ? await SpeechTranscriber.supportedLocale(equivalentTo: preferred)
+            : nil
+        guard let locale = appleLocale else {
+            if TranscriptionLanguage.usesWhisper(preferred) {
+                return try await WhisperTranscriptionService.transcribe(
+                    fileURL: fileURL,
+                    locale: preferred,
+                    languageName: languageName,
+                    onProgress: onProgress
+                )
+            }
+            guard SpeechTranscriber.isAvailable else {
+                throw TranscriptionFailed(message: "On-device speech transcription is not available on this Mac.")
+            }
             throw TranscriptionFailed(message: "\(languageName) speech models are not supported on this Mac.")
         }
 
@@ -74,23 +84,7 @@ nonisolated enum TranscriptionService {
             return latest.withLock { $0.text }.trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
-        // Publish the live transcript on a timer instead of per result. Awaiting the UI for each of the
-        // thousands of results throttles the analyzer to the speed of re-rendering the growing transcript.
-        let liveUpdates = Task {
-            var shownVersion = 0
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(150))
-                let current = latest.withLock { $0 }
-                guard current.version != shownVersion else { continue }
-                shownVersion = current.version
-                await onProgress(
-                    .transcribing(
-                        text: current.text.trimmingCharacters(in: .whitespacesAndNewlines),
-                        fraction: current.fraction
-                    )
-                )
-            }
-        }
+        let liveUpdates = publishLiveUpdates(read: { latest.withLock { $0 } }, onProgress: onProgress)
         defer { liveUpdates.cancel() }
 
         try await withTaskCancellationHandler {
@@ -135,6 +129,29 @@ nonisolated enum TranscriptionService {
         }
     }
 
+    /// Publishes the live transcript on a timer instead of per result. Awaiting the UI for each of the
+    /// thousands of results throttles the analyzer to the speed of re-rendering the growing transcript.
+    static func publishLiveUpdates(
+        read: @escaping @Sendable () -> LiveSnapshot,
+        onProgress: @escaping @MainActor @Sendable (ProgressUpdate) -> Void
+    ) -> Task<Void, Never> {
+        Task {
+            var shownVersion = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(150))
+                let current = read()
+                guard current.version != shownVersion else { continue }
+                shownVersion = current.version
+                await onProgress(
+                    .transcribing(
+                        text: current.text.trimmingCharacters(in: .whitespacesAndNewlines),
+                        fraction: current.fraction
+                    )
+                )
+            }
+        }
+    }
+
     private static func reserve(_ locale: Locale) async throws {
         let reserved = await AssetInventory.reservedLocales
         guard !reserved.contains(where: { TranscriptionLanguage.matches($0, locale) }) else { return }
@@ -174,9 +191,7 @@ nonisolated enum TranscriptionService {
     }
 }
 
-/// Feeds a file to the analyzer in the analyzer's format. Unlike `analyzeSequence(from:)`, it ends
-/// cleanly when a file is shorter than its header claims (common for M4A), instead of failing with eofErr.
-nonisolated private struct LiveSnapshot: Sendable {
+nonisolated struct LiveSnapshot: Sendable {
     private(set) var text = ""
     private(set) var fraction: Double?
     private(set) var version = 0
@@ -190,7 +205,9 @@ nonisolated private struct LiveSnapshot: Sendable {
     }
 }
 
-nonisolated private final class FileAudioSource: @unchecked Sendable {
+/// Feeds a file to the analyzer in the analyzer's format. Unlike `analyzeSequence(from:)`, it ends
+/// cleanly when a file is shorter than its header claims (common for M4A), instead of failing with eofErr.
+nonisolated final class FileAudioSource: @unchecked Sendable {
     private static let chunkFrames: AVAudioFrameCount = 16_384
 
     private let file: AVAudioFile
@@ -198,6 +215,7 @@ nonisolated private final class FileAudioSource: @unchecked Sendable {
     private let converter: AVAudioConverter?
     private let lock = NSLock()
     private var isFinished = false
+    private var skippedFrames: AVAudioFramePosition = 0
     private(set) var readError: Error?
 
     init(file: AVAudioFile, outputFormat: AVAudioFormat) throws {
@@ -233,15 +251,28 @@ nonisolated private final class FileAudioSource: @unchecked Sendable {
         guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: Self.chunkFrames) else {
             return nil
         }
-        do {
-            try file.read(into: buffer)
-        } catch let error as NSError where error.domain == NSOSStatusErrorDomain && error.code == Int(eofErr) {
-            return nil
-        } catch {
-            readError = error
-            return nil
+        // Apple's AAC decoder rejects some packets that other decoders accept (error -50), often in files
+        // extracted from video. Skip past them one packet at a time, giving up if too much audio is unreadable.
+        let packetFrames = AVAudioFramePosition(max(1, file.fileFormat.streamDescription.pointee.mFramesPerPacket))
+        let maxSkippedFrames = AVAudioFramePosition(file.processingFormat.sampleRate * 30)
+        while true {
+            let start = file.framePosition
+            do {
+                try file.read(into: buffer)
+                return buffer.frameLength > 0 ? buffer : nil
+            } catch let error as NSError where error.domain == NSOSStatusErrorDomain && error.code == Int(eofErr) {
+                return nil
+            } catch {
+                skippedFrames += packetFrames
+                let next = start + packetFrames
+                guard skippedFrames <= maxSkippedFrames else {
+                    readError = error
+                    return nil
+                }
+                guard next < file.length else { return nil }
+                file.framePosition = next
+            }
         }
-        return buffer.frameLength > 0 ? buffer : nil
     }
 
     private func convert(_ input: AVAudioPCMBuffer, with converter: AVAudioConverter) -> AVAudioPCMBuffer? {
@@ -267,7 +298,7 @@ nonisolated private final class FileAudioSource: @unchecked Sendable {
     }
 }
 
-nonisolated private final class ProgressBridge: @unchecked Sendable {
+nonisolated final class ProgressBridge: @unchecked Sendable {
     private var observation: NSKeyValueObservation?
     private let lock = NSLock()
 

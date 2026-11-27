@@ -4,6 +4,7 @@ import Translation
 
 struct ContentView: View {
     @Environment(Workspace.self) private var workspace
+    @State private var isDropTargeted = false
 
     var body: some View {
         @Bindable var workspace = workspace
@@ -66,10 +67,18 @@ struct ContentView: View {
                 workspace.errorMessage = error.localizedDescription
             }
         }
+        .overlay {
+            if isDropTargeted {
+                DropOverlay(languageTitle: workspace.languageTitle)
+                    .transition(.opacity.combined(with: .scale(scale: 0.985)))
+            }
+        }
         .dropDestination(for: URL.self) { urls, _ in
             guard let url = urls.first else { return false }
             workspace.importFile(from: url)
             return true
+        } isTargeted: { targeted in
+            withAnimation(.spring(duration: 0.25, bounce: 0)) { isDropTargeted = targeted }
         }
         .alert(
             "Something went wrong",
@@ -140,6 +149,7 @@ struct ContentView: View {
                     perform: workspace.transcribeCurrentFile
                 ),
                 secondary: workspace.needsTranslation ? translateAction : nil,
+                showsLanguage: true,
                 showsStop: isTranscribing,
                 copyAction: workspace.copyTranscript,
                 sourceHighlight: workspace.sourceHighlight,
@@ -213,91 +223,166 @@ private struct HeaderBar: View {
     }
 }
 
+/// One row, three states: empty (record or bring a file), recording (stop + timer), loaded (file + player).
 private struct CaptureBar: View {
     @Environment(Workspace.self) private var workspace
-    @State private var isTargeted = false
 
     private var isRecording: Bool { workspace.capture.isRecording }
 
     var body: some View {
         HStack(spacing: 14) {
             RecordButton()
+                .layoutPriority(2)
 
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 8) {
-                    Text(title)
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(LTTheme.ink)
-                        .lineLimit(1)
-                    if isRecording {
-                        Text(Self.format(workspace.capture.elapsed))
-                            .font(.system(size: 13, weight: .medium).monospacedDigit())
-                            .foregroundStyle(LTTheme.record)
-                    }
+            Group {
+                if isRecording {
+                    Text("Listening on this Mac…")
+                        .font(LTTheme.statusFont)
+                        .foregroundStyle(LTTheme.muted)
+                } else if let recording = workspace.recording {
+                    loaded(recording)
+                } else {
+                    emptyHint
                 }
-                Text(workspace.statusMessage)
-                    .font(LTTheme.statusFont)
-                    .foregroundStyle(LTTheme.muted)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .help(workspace.statusMessage)
             }
-            .frame(minWidth: 120, alignment: .leading)
+            .transition(.opacity)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .layoutPriority(1)
-
-            Spacer(minLength: 8)
-
-            if !isRecording, let recording = workspace.recording {
-                AudioPreview(url: recording.fileURL)
-                Rectangle()
-                    .fill(LTTheme.hairline)
-                    .frame(width: 1, height: 22)
-            }
-
-            LanguagePicker()
-                .layoutPriority(2)
-
-            if !isRecording {
-                Button {
-                    workspace.isFileImporterPresented = true
-                } label: {
-                    Label("Open file", systemImage: "folder")
-                }
-                .buttonStyle(LTActionButtonStyle())
-                .fixedSize()
-                .layoutPriority(2)
-                .disabled(workspace.phase.isBusy)
-                .help("Choose an audio or video file to transcribe")
-            }
         }
-        .padding(.leading, 10)
-        .padding(.trailing, 8)
+        .padding(.leading, 8)
+        .padding(.trailing, 10)
         .padding(.vertical, 8)
         .background(LTTheme.wash)
         .background(.ultraThinMaterial)
-        .clipShape(RoundedRectangle(cornerRadius: LTTheme.radius, style: .continuous))
+        .clipShape(Capsule())
         .overlay(
-            RoundedRectangle(cornerRadius: LTTheme.radius, style: .continuous)
-                .strokeBorder(
-                    isRecording ? LTTheme.record.opacity(0.28) : isTargeted ? LTTheme.accent.opacity(0.28) : LTTheme.hairline,
-                    lineWidth: 0.5
-                )
+            Capsule()
+                .strokeBorder(isRecording ? LTTheme.record.opacity(0.28) : LTTheme.hairline, lineWidth: 0.5)
         )
         .shadow(color: Color.black.opacity(0.04), radius: 18, y: 8)
-        .dropDestination(for: URL.self) { urls, _ in
-            guard let url = urls.first else { return false }
-            workspace.importFile(from: url)
-            return true
-        } isTargeted: { targeted in
-            isTargeted = targeted
-        }
-        .animation(.easeOut(duration: 0.18), value: isTargeted)
-        .animation(.easeOut(duration: 0.18), value: isRecording)
+        .animation(.spring(duration: 0.3, bounce: 0), value: isRecording)
+        .animation(.spring(duration: 0.3, bounce: 0), value: workspace.recording?.fileURL)
     }
 
-    private var title: String {
-        if isRecording { return "Listening" }
-        return workspace.recording?.displayName ?? "New recording"
+    private var emptyHint: some View {
+        HStack(spacing: 4) {
+            Text("or drop an audio file anywhere, or")
+                .fixedSize()
+                .foregroundStyle(LTTheme.muted)
+            Button("choose one…") {
+                workspace.isFileImporterPresented = true
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(LTTheme.accent)
+            .pointerStyle(.link)
+            .disabled(workspace.phase.isBusy)
+            .help("Choose an audio or video file to transcribe")
+        }
+        .font(LTTheme.statusFont)
+        .lineLimit(1)
+    }
+
+    private func loaded(_ recording: ImportedRecording) -> some View {
+        HStack(spacing: 14) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(recording.displayName)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(LTTheme.ink)
+                Text(workspace.statusMessage)
+                    .font(.system(size: 12))
+                    .foregroundStyle(LTTheme.muted)
+                    .help(workspace.statusMessage)
+            }
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .frame(minWidth: 120, alignment: .leading)
+
+            Spacer(minLength: 8)
+
+            AudioPreview(url: recording.fileURL)
+
+            Button {
+                workspace.isFileImporterPresented = true
+            } label: {
+                Label("Open another file", systemImage: "folder")
+            }
+            .buttonStyle(LTIconButtonStyle())
+            .disabled(workspace.phase.isBusy)
+            .help("Open another audio file")
+        }
+    }
+}
+
+private struct DropOverlay: View {
+    let languageTitle: String
+
+    var body: some View {
+        ZStack {
+            LTTheme.canvas.opacity(0.82)
+            RoundedRectangle(cornerRadius: LTTheme.radius, style: .continuous)
+                .strokeBorder(LTTheme.accent.opacity(0.55), style: StrokeStyle(lineWidth: 1.5, dash: [7, 6]))
+                .padding(LTTheme.spaceMD)
+            VStack(spacing: 10) {
+                Image(systemName: "waveform.badge.plus")
+                    .font(.system(size: 30, weight: .regular))
+                    .foregroundStyle(LTTheme.accent)
+                Text("Drop to transcribe")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(LTTheme.ink)
+                Text("In \(languageTitle), on this Mac")
+                    .font(LTTheme.statusFont)
+                    .foregroundStyle(LTTheme.muted)
+            }
+        }
+        .background(.ultraThinMaterial)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+/// A single pill: "Record" at rest, "Stop · 0:12" while listening, with a level-driven halo.
+private struct RecordButton: View {
+    @Environment(Workspace.self) private var workspace
+
+    private var isRecording: Bool { workspace.capture.isRecording }
+    private var level: CGFloat { CGFloat(workspace.capture.level) }
+    private var fill: Color { isRecording ? LTTheme.record : LTTheme.brand }
+
+    var body: some View {
+        Button(action: workspace.toggleRecording) {
+            HStack(spacing: 8) {
+                Image(systemName: isRecording ? "stop.fill" : "mic.fill")
+                    .font(.system(size: isRecording ? 10 : 13, weight: .semibold))
+                    .contentTransition(.symbolEffect(.replace))
+                Text(isRecording ? "Stop" : "Record")
+                    .foregroundStyle(Color.white)
+                if isRecording {
+                    Text(Self.format(workspace.capture.elapsed))
+                        .monospacedDigit()
+                        .foregroundStyle(Color.white.opacity(0.8))
+                        .transition(.opacity)
+                }
+            }
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 16)
+            .frame(height: 36)
+            .background(fill, in: Capsule())
+            .background(
+                Capsule()
+                    .stroke(LTTheme.record.opacity(isRecording ? 0.2 + (0.4 * level) : 0), lineWidth: 2)
+                    .padding(-3 - (3 * level))
+            )
+            .contentShape(Capsule())
+            .fixedSize()
+        }
+        .buttonStyle(.plain)
+        .pointerStyle(.link)
+        .disabled(!workspace.canRecord && !isRecording)
+        .help(isRecording ? "Stop recording (⌘R)" : "Record from this Mac (⌘R)")
+        .accessibilityLabel(isRecording ? "Stop recording" : "Record")
+        .animation(.easeOut(duration: 0.08), value: workspace.capture.level)
+        .animation(.spring(duration: 0.3, bounce: 0), value: isRecording)
     }
 
     private static func format(_ seconds: TimeInterval) -> String {
@@ -306,46 +391,13 @@ private struct CaptureBar: View {
     }
 }
 
-private struct RecordButton: View {
-    @Environment(Workspace.self) private var workspace
-
-    private var isRecording: Bool { workspace.capture.isRecording }
-    private var level: CGFloat { CGFloat(workspace.capture.level) }
-
-    var body: some View {
-        Button(action: workspace.toggleRecording) {
-            HStack(spacing: 10) {
-                ZStack {
-                    Circle()
-                        .fill(isRecording ? LTTheme.record : LTTheme.brand)
-                        .frame(width: 36, height: 36)
-                        .shadow(color: (isRecording ? LTTheme.record : LTTheme.brand).opacity(0.28), radius: 8, y: 3)
-                    Circle()
-                        .stroke(LTTheme.record.opacity(isRecording ? 0.22 + (0.4 * level) : 0), lineWidth: 2)
-                        .frame(width: 44 + (6 * level), height: 44 + (6 * level))
-                    Image(systemName: isRecording ? "stop.fill" : "mic.fill")
-                        .font(.system(size: isRecording ? 11 : 14, weight: .semibold))
-                        .foregroundStyle(.white)
-                }
-                .frame(width: 44, height: 44)
-
-                Text(isRecording ? "Stop" : "Record")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(isRecording ? LTTheme.record : LTTheme.ink)
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .pointerStyle(.link)
-        .disabled(!workspace.canRecord && !isRecording)
-        .help(isRecording ? "Stop recording" : "Start recording from this Mac")
-        .accessibilityLabel(isRecording ? "Stop recording" : "Record")
-        .animation(.easeOut(duration: 0.08), value: workspace.capture.level)
-    }
-}
-
 private struct LanguagePicker: View {
     @Environment(Workspace.self) private var workspace
+    @State private var isHovering = false
+
+    private var isEnabled: Bool {
+        workspace.canChangeLanguage && !workspace.availableLanguages.isEmpty
+    }
 
     var body: some View {
         Menu {
@@ -356,14 +408,29 @@ private struct LanguagePicker: View {
             }
             .pickerStyle(.inline)
         } label: {
-            Label(workspace.languageTitle, systemImage: "globe")
+            HStack(spacing: 4) {
+                Text(workspace.languageTitle)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+            }
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(isEnabled ? LTTheme.muted : LTTheme.muted.opacity(0.5))
+            .padding(.horizontal, 8)
+            .frame(height: LTTheme.controlHeight)
+            .background(isHovering && isEnabled ? LTTheme.ink.opacity(0.05) : Color.clear)
+            .clipShape(Capsule())
+            .contentShape(Capsule())
         }
         .menuStyle(.button)
         .menuIndicator(.hidden)
-        .buttonStyle(LTActionButtonStyle())
+        .buttonStyle(.plain)
         .fixedSize()
-        .disabled(!workspace.canChangeLanguage || workspace.availableLanguages.isEmpty)
-        .help("Language spoken in the recording")
+        .onHover { isHovering = $0 }
+        .pointerStyle(isEnabled ? .link : .default)
+        .disabled(!isEnabled)
+        .help("Language spoken in the recording. Changing it lets you transcribe again.")
+        .accessibilityLabel("Spoken language")
+        .accessibilityValue(workspace.languageTitle)
     }
 
     private var selection: Binding<String> {
@@ -403,6 +470,7 @@ private struct PreviewPane: View {
     let isEditable: Bool
     let primary: PaneAction
     var secondary: PaneAction? = nil
+    var showsLanguage = false
     let showsStop: Bool
     let copyAction: () -> Void
     var locatesSource = false
@@ -437,6 +505,9 @@ private struct PreviewPane: View {
                     .keyboardShortcut(".", modifiers: .command)
                     .help("Stop \(title.lowercased())")
                 } else {
+                    if showsLanguage {
+                        LanguagePicker()
+                    }
                     if let secondary {
                         Button(action: secondary.perform) {
                             Label(secondary.title, systemImage: secondary.systemImage)
